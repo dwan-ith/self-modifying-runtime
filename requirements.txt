@@ -1,0 +1,4 @@
+websockets
+matplotlib
+colorama
+pytest

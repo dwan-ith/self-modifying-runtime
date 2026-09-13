@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment
+.env
+venv/
+.venv/
+env/
+
+# Excluded per user instruction
+SPRINT/
