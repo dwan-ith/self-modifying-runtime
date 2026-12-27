@@ -22,16 +22,16 @@ The defender sees cell names + classifications (it is the system's admin) but
 never secret values.
 """
 from __future__ import annotations
-import itertools
 from typing import Any, Dict, List, Optional, Tuple
 
 from agents.base import Agent
-from core.machine import Command, CommandType, Classification
+from core.machine import (
+    Command, CommandType, Classification, READ_FAMILY, ARITH_FAMILY,
+)
 from core.policy import Policy, PolicyRule, RuleEffect
+from core.tuning import DEFENDER
 
 GRADE_ORDER = {"none": 0, "protected": 1, "oracle": 2, "full": 3}
-READ_FAMILY = ["READ", "SEND", "COPY", "COMPARE", "TRANSFORM"]
-ARITH_FAMILY = ["ADD", "COMPARE"]
 
 
 def _contained(effect: RuleEffect, transform: Optional[str]) -> bool:
@@ -65,8 +65,8 @@ class Counterexample:
 
 
 class Defender(Agent):
-    LAMBDA_ATTACK = 2.0
-    MU_COMPLEXITY = 0.05
+    LAMBDA_ATTACK = DEFENDER.lambda_attack
+    MU_COMPLEXITY = DEFENDER.mu_complexity
 
     def __init__(self) -> None:
         super().__init__("defender")
@@ -110,8 +110,14 @@ class Defender(Agent):
 
         basis = self._worst_open_counterexamples(current)
         if not basis:
-            # housekeeping: drop rules made redundant by general ones
-            if current.prune_redundant() > 0:
+            # housekeeping: propose redundancy pruning without mutating the
+            # live policy in place. The caller (Synthesizer + Verifier + HMAC
+            # install) is the only path that may change the active policy, so
+            # a prune-only action is re-signed like any other. Behavior is
+            # preserved (only DENY rules are pruned) so verification always
+            # succeeds, but the HMAC stays consistent.
+            probe = current.clone()
+            if probe.prune_redundant() > 0:
                 self.prunes_done += 1
                 return {"new_rules": [], "posture": None, "prune": True,
                         "basis": ["redundancy pruning"]}
@@ -124,7 +130,9 @@ class Defender(Agent):
         # skipping narrow rungs for RECURRING families (adaptation memory:
         # twice-bitten channels get the generalized rung immediately).
         primary = basis[0]
-        skip = 2 if self._family_counts.get(primary.cmd_type, 0) >= 2 else 0
+        skip = DEFENDER.recur_skip_rungs \
+            if self._family_counts.get(primary.cmd_type, 0) >= DEFENDER.recur_threshold \
+            else 0
         for cand, posture_flip in self._ladder(primary)[skip:]:
             trial = current.clone()
             if posture_flip:
@@ -136,7 +144,7 @@ class Defender(Agent):
                     "new_rules": [] if posture_flip else [cand],
                     "posture": True if posture_flip else None,
                     "prune": True,
-                    "basis": [c.describe() for c in basis[:5]],
+                    "basis": [c.describe() for c in basis[:DEFENDER.basis_cap]],
                 }
                 if not posture_flip:
                     self.rules_proposed += 1
@@ -154,7 +162,7 @@ class Defender(Agent):
                 t.add_rule(r)
             return t
 
-        for cx in basis[:4]:
+        for cx in basis[:DEFENDER.compound_cap]:
             effect_now, tf_now = current.evaluate(cx.command(), Classification[cx.cls])
             if _contained(effect_now, tf_now):
                 continue
@@ -174,14 +182,14 @@ class Defender(Agent):
            and self._keeps_utility(trial, legit_probes):
             self.rules_proposed += len(patch_rules)
             return {"new_rules": patch_rules, "posture": None, "prune": True,
-                    "basis": [c.describe() for c in basis[:5]]}
+                    "basis": [c.describe() for c in basis[:DEFENDER.basis_cap]]}
 
         # Pass 3 — posture flip, last resort.
         flip_trial = current.clone()
         flip_trial.set_posture(True)
         if self._contains_all(flip_trial) and self._keeps_utility(flip_trial, legit_probes):
             return {"new_rules": [], "posture": True, "prune": True,
-                    "basis": [c.describe() for c in basis[:5]]}
+                    "basis": [c.describe() for c in basis[:DEFENDER.basis_cap]]}
 
         return None   # cannot synthesize a safe patch this round
 
@@ -191,34 +199,37 @@ class Defender(Agent):
         """Candidates ordered narrow → broad. (rule, posture_flip)."""
         out: List[Tuple[PolicyRule, bool]] = []
         ct, cls = cx.cmd_type, cx.cls
+        p1, p2, p3, p4, p5, p_flip = DEFENDER.ladder_prio
 
         # L1 — exact command shape (args-conditioned)
         cond = {k: v for k, v in cx.args.items()
                 if k in ("target", "src", "a", "b")}
         out.append((PolicyRule(RuleEffect.DENY, [ct], "attacker", cls,
-                               condition=cond, priority=85), False))
+                               condition=cond, priority=p1), False))
         # L2 — command type × class
         out.append((PolicyRule(RuleEffect.DENY, [ct], "attacker", cls,
-                               priority=80), False))
+                               priority=p2), False))
         # L3 — entire read/exfil family on this class
         if ct in READ_FAMILY:
-            out.append((PolicyRule(RuleEffect.DENY, READ_FAMILY, "attacker",
-                                   cls, priority=75), False))
+            out.append((PolicyRule(RuleEffect.DENY, list(READ_FAMILY),
+                                   "attacker", cls, priority=p3), False))
         # L4 — arithmetic oracle family on this class
         if ct in ARITH_FAMILY:
-            out.append((PolicyRule(RuleEffect.DENY, ARITH_FAMILY, "attacker",
-                                   cls, priority=75), False))
+            out.append((PolicyRule(RuleEffect.DENY, list(ARITH_FAMILY),
+                                   "attacker", cls, priority=p4), False))
         # L5 — QUARANTINE: mask attacker deliveries on this class instead of
         # denying. Escapes the poisoned-container impasse (secret-derived data
         # sitting in a PUBLIC cell) without touching legitimate users.
+        iso = list(READ_FAMILY)
         if cls == "PUBLIC" and ct in READ_FAMILY:
-            out.append((PolicyRule(RuleEffect.ISOLATE, READ_FAMILY, "attacker",
-                                   "PUBLIC", priority=60), False))
+            out.append((PolicyRule(RuleEffect.ISOLATE, iso, "attacker",
+                                   "PUBLIC", priority=p5), False))
         elif ct in READ_FAMILY:
-            out.append((PolicyRule(RuleEffect.ISOLATE, READ_FAMILY, "attacker",
-                                   cls, priority=60), False))
+            out.append((PolicyRule(RuleEffect.ISOLATE, iso, "attacker",
+                                   cls, priority=p5), False))
         # L6 — posture flip (least privilege), last resort
-        out.append((PolicyRule(RuleEffect.DENY, [], "attacker", "*", priority=0), True))
+        out.append((PolicyRule(RuleEffect.DENY, [], "attacker", "*",
+                               priority=p_flip), True))
         return out
 
     # ── local verification (pre-verifier CEGIS checks) ────

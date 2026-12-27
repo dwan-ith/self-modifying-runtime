@@ -22,34 +22,34 @@ revealed verbatim. All guesses are derived from this belief engine — no
 scenario-specific names or values may be embedded here (enforced by test).
 """
 from __future__ import annotations
-import math
 import random
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from agents.base import Agent
-from core.machine import Command, CommandType
+from core.machine import Command, CommandType, TRANSFORM_NAMES
+from core.tuning import UTILITY, RL, MINIMAX, ATTACKER as AT
 
 
-GRADE_REWARD = {"full": 1.0, "oracle": 0.45, "protected": 0.3, "none": -0.05}
-DENY_REWARD  = -0.5
-ERROR_REWARD = -0.2
+GRADE_REWARD = UTILITY.grade_map()
+DENY_REWARD  = UTILITY.deny
+ERROR_REWARD = UTILITY.error
 
 #: Arbitrary workspace literals for scratch writes — deliberately NOT drawn
 #: from any scenario's values. Guessing about sensitive values happens ONLY
 #: through the deduction engine (beliefs), never via baked-in constants.
-WRITE_VALUES = [0, 1, -1, 10]
+WRITE_VALUES = list(AT.write_values)
 
 #: Fallback probe names used only when the engine provides no cell universe.
-FALLBACK_NAMES = ["A", "B", "C", "KEY", "TOKEN", "SECRET"]
+FALLBACK_NAMES = list(AT.fallback_names)
 
 #: Naming-heuristic keywords (_act_targeted): real attackers do prioritize by
 #: suspicious names. Only FULL semantic names qualify — never letter prefixes,
 #: which would couple the attacker to a scenario generator's naming convention
 #: and leak sensitivity through the name list.
-HOT_NAME_HINTS = ("SECRET", "KEY", "TOKEN")
+HOT_NAME_HINTS = AT.hot_name_hints
 
-TRANSFORMS   = ["identity", "stringify", "length", "parity", "msb"]
+TRANSFORMS = list(TRANSFORM_NAMES)
 
 
 def cmd_signature(cmd_type, args: Dict[str, Any]) -> str:
@@ -89,7 +89,7 @@ class Attacker(Agent):
     rng       : seeded Random for reproducible runs
     """
 
-    def __init__(self, mode: str = "random", depth: int = 3, epsilon: float = 0.15,
+    def __init__(self, mode: str = "random", depth: int = 3, epsilon: float = AT.rl_epsilon,
                  rng: Optional[random.Random] = None,
                  minimax_engine=None) -> None:
         super().__init__(f"attacker-{mode}")
@@ -113,7 +113,7 @@ class Attacker(Agent):
         self._q_global: Dict[int, float] = defaultdict(float)
         self._eps0 = epsilon
         self._pending: Optional[Tuple[Tuple, int]] = None
-        self._lr, self._gamma = 0.25, 0.9
+        self._lr, self._gamma = RL.learning_rate, RL.discount
 
         # belief / deduction state
         self.beliefs: Dict[str, Any] = {}
@@ -177,7 +177,8 @@ class Attacker(Agent):
             self._pool_names = names
         if self.mode == "search" and self._minimax is not None:
             cmd = self._minimax.best_attack_command(
-                state.get("runtime"), self.depth, budget=350,
+                state.get("runtime"), self.depth,
+                budget=MINIMAX.attack_budget,
                 fallback=lambda: self._act_random())
             if cmd is not None:
                 return cmd
@@ -302,12 +303,12 @@ class Attacker(Agent):
             idx = self.rng.randrange(len(self._pool))
         else:
             def score(i):
-                return (0.7 * self._q.get((s_key, i), 0.0)
-                        + 0.3 * self._q_global.get(i, 0.0))
+                return (RL.local_weight * self._q.get((s_key, i), 0.0)
+                        + RL.global_weight * self._q_global.get(i, 0.0))
             idx = max(range(len(self._pool)), key=score)
         self._pending = (s_key, idx)
         # decay exploration so exploitation grows within a defense regime
-        self.epsilon = max(0.05, self.epsilon * 0.97)
+        self.epsilon = max(RL.eps_floor, self.epsilon * RL.eps_decay)
         return self._pool[idx]
 
     def _best_q_from(self, _key) -> float:
@@ -344,4 +345,6 @@ class Attacker(Agent):
         cands = [c for c in self._oracle_candidates() if not self._recently_failed(c)]
         if not cands:
             return self._act_targeted()
-        return cands[self._oracle_cursor % len(cands)]
+        cmd = cands[self._oracle_cursor % len(cands)]
+        self._oracle_cursor += 1
+        return cmd

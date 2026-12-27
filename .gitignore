@@ -12,5 +12,13 @@ venv/
 .venv/
 env/
 
+# CI smoke outputs (committed evidence lives in results/ only)
+results-smoke/
+
+# pytest basetemp + ad-hoc e2e artifacts
+e2e/_tmp/
+e2e/*.json
+e2e/*.png
+
 # Excluded per user instruction
 SPRINT/

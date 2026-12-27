@@ -89,6 +89,8 @@ class MetricsTracker:
             "spoof_succeeded_total":    sum(spoofs),
             "schema_blocks_total":      sum(r.schema_blocks for r in self._rounds),
             "last_epoch_with_full_leak": last_full,
+            "last_epoch_attack_success": round(attacks[-1], 4),
+            "last_epoch_knowledge":      round(knowledges[-1], 4),
             "final_defense_complexity": self._rounds[-1].defense_complexity,
             "min_defense_complexity":   min(r.defense_complexity for r in self._rounds),
             "total_adaptations":        self._rounds[-1].adaptation_count,

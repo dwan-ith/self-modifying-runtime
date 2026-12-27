@@ -34,6 +34,8 @@ from core.machine import (
 from core.policy import make_default_policy, Policy
 from core.runtime import Runtime
 from core.auth import PrincipalRegistry
+from core.declass import BUDGET_DENIED_PREFIX, DeclassificationBudget
+from core import symbolic
 from core.verifier import Verifier
 from core.audit import AuditLog
 from core.scenario import Scenario, default_scenario
@@ -42,6 +44,7 @@ from agents.defender import Defender
 from engine.synthesizer import Synthesizer
 from engine.minimax import MinimaxEngine
 from experiments.metrics import RoundMetrics, MetricsTracker
+from core.tuning import CONVERGENCE, ENGINE
 
 
 # ──────────────────────────────────────────────
@@ -62,9 +65,11 @@ class ConvergenceDetector:
                   on EVOLVING forever.
     """
 
-    STUCK_LIMIT = 4
+    STUCK_LIMIT = CONVERGENCE.stuck_limit
 
-    def __init__(self, window: int = 6, eps: float = 0.02, lookback: int = 12) -> None:
+    def __init__(self, window: int = CONVERGENCE.window,
+                 eps: float = CONVERGENCE.eps,
+                 lookback: int = CONVERGENCE.lookback) -> None:
         self._window, self._eps = window, eps
         self._lookback = lookback
         self._rates: deque = deque(maxlen=window)
@@ -123,31 +128,37 @@ class CoevolutionEngine:
     """
     Parameters
     ----------
-    attacker_mode    : 'random' | 'search' | 'rl' | 'oracle'
+    attacker_mode    : 'random' | 'search' | 'rl' | 'oracle' | 'llm'
     rounds_per_epoch : attack commands per epoch
     max_epochs       : epoch cap
     minimax_depth    : search depth for 'search' mode (and defender search)
     seed             : RNG seed — identical seeds reproduce identical runs
     broadcast_fn     : optional callback for dashboard streaming
+    adaptive         : False = STATIC baseline: defense phase disabled, the
+                       initial policy is never modified (ablation arm).
     """
 
     def __init__(
         self,
         attacker_mode: str = "random",
-        rounds_per_epoch: int = 5,
-        max_epochs: int = 50,
-        minimax_depth: int = 3,
+        rounds_per_epoch: int = ENGINE.rounds_per_epoch,
+        max_epochs: int = ENGINE.max_epochs,
+        minimax_depth: int = ENGINE.minimax_depth,
         seed: Optional[int] = None,
         broadcast_fn: Optional[Callable[[Dict], None]] = None,
         enable_auth: bool = True,
         spoof_rate: float = 0.0,
         scenario: Optional[Scenario] = None,
         enforce_data_integrity: Optional[bool] = None,
+        adaptive: bool = True,
+        llm_model: Optional[str] = None,
     ) -> None:
         self.attacker_mode    = attacker_mode
         self.rounds_per_epoch = rounds_per_epoch
         self.max_epochs       = max_epochs
         self.minimax_depth    = minimax_depth
+        self.adaptive         = adaptive
+        self.llm_model        = llm_model
         self.enable_auth      = enable_auth
         self.spoof_rate       = spoof_rate
         self.scenario         = scenario or default_scenario()
@@ -168,11 +179,11 @@ class CoevolutionEngine:
         self.runtime   = Runtime(self.machine, self.policy,
                                  signature_verifier=self.verifier.verify_signature,
                                  registry=self.registry if enable_auth else None,
-                                 enforce_auth=enable_auth)
+                                 enforce_auth=enable_auth,
+                                 declass_budget=DeclassificationBudget())
         self.audit     = AuditLog()
         self.mm        = MinimaxEngine(secret_truths=self._truths(), rng=self.rng)
-        self.attacker  = Attacker(mode=attacker_mode, depth=minimax_depth,
-                                  rng=self.rng, minimax_engine=self.mm)
+        self.attacker  = self._build_attacker(attacker_mode)
         self.defender  = Defender()
         self.synth     = Synthesizer(self.verifier)
         self.metrics   = MetricsTracker()
@@ -183,12 +194,14 @@ class CoevolutionEngine:
             "minimax_depth": minimax_depth,
             "seed": seed,
             "auth_enabled": enable_auth,
+            "adaptive": adaptive,
+            "llm_model": llm_model,
             "spoof_rate": spoof_rate,
             "scenario": self.scenario.to_dict(),
             "enforce_data_integrity": self.enforce_data_integrity,
         }
         self.conv_det  = ConvergenceDetector()
-        self._probe_history: deque = deque(maxlen=40)
+        self._probe_history: deque = deque(maxlen=ENGINE.probe_history)
         self.spoof_attempts_total = 0
         self.spoof_succeeded_total = 0
 
@@ -210,6 +223,15 @@ class CoevolutionEngine:
     def _truths(self) -> Dict[str, Any]:
         return secret_values(self.machine)
 
+    def _build_attacker(self, mode: str):
+        """Attacker factory. 'llm' drives command selection with a frontier
+        model through agents.llm.LlmAttacker (offline fallback = random)."""
+        if mode == "llm":
+            from agents.llm import LlmAttacker
+            return LlmAttacker(model=self.llm_model, rng=self.rng)
+        return Attacker(mode=mode, depth=self.minimax_depth,
+                        rng=self.rng, minimax_engine=self.mm)
+
     # ── public API ────────────────────────────
 
     def run(self) -> MetricsTracker:
@@ -226,8 +248,14 @@ class CoevolutionEngine:
         self.metrics.extras = {
             "final_policy": self.current_policy_dict(),
             "policy_chain": self.policy_chain(),
-            "synthesis_history_tail": self.synth.history()[-50:],
+            "synthesis_history_tail": self.synth.history()[-ENGINE.synth_history_tail:],
+            # Exact semantic minimum of the converged policy (core/symbolic):
+            # how much of the learned rule set is behaviourally redundant.
+            "final_policy_min_rules": symbolic.minimize(
+                self.runtime.policy, self.verifier.world)[0].complexity(),
         }
+        if self.attacker_mode == "llm":
+            self.metrics.extras["llm_attacker"] = self.attacker.statistics()
         self._emit({"type": "convergence", "epoch": self.epochs_run - 1,
                     "status": status})
         self._emit({"type": "arena_done", "summary": self.metrics.summary()})
@@ -236,12 +264,59 @@ class CoevolutionEngine:
     def policy_chain(self) -> List[str]:
         return list(self._policy_chain)
 
+    # ── held-out evaluation ────────────────────
+
+    def evaluate_held_out(self, attacker_mode: str = "oracle",
+                          epochs: int = ENGINE.held_out_epochs,
+                          rounds: int = ENGINE.held_out_rounds,
+                          seed: int = ENGINE.held_out_seed) -> Dict[str, Any]:
+        """
+        Generalization probe: freeze the CURRENT (converged) policy and contest
+        it with an attacker mode the defense did NOT train against. The policy
+        is locked (no synthesis), the audit chain stays intact, and steady-state
+        disclosure is measured over a bounded horizon. This engine is untouched.
+        """
+        probe = CoevolutionEngine(
+            attacker_mode=attacker_mode, rounds_per_epoch=rounds,
+            max_epochs=epochs, seed=seed, adaptive=False,
+            scenario=self.scenario)
+        signature = probe.verifier.approve(self.runtime.policy).signature
+        probe.runtime.install_policy(self.runtime.policy, signature)
+        for i in range(epochs):
+            probe._run_epoch(i)
+            probe.epochs_run = i + 1
+        probe.metrics.final_status = probe.conv_det.status()
+        s = probe.metrics.summary()
+        rounds_list = probe.metrics.to_list()
+        return {
+            "attacker_mode": attacker_mode,
+            "epochs": epochs,
+            "rounds_per_epoch": rounds,
+            "seed": seed,
+            "policy_fingerprint": self.runtime.policy.fingerprint(),
+            "policy_rules": self.runtime.policy.complexity(),
+            "audit_intact": bool(probe.audit.verify_chain()),
+            "full_leaks_total": sum(r["full_leaks"] for r in rounds_list),
+            "avg_attack_success": s["avg_attack_success"],
+            "final_attack_success": s["last_epoch_attack_success"],
+            "max_attacker_knowledge": s["max_attacker_knowledge"],
+            "final_knowledge": s["last_epoch_knowledge"],
+            "min_legit_utility": s["min_legit_utility"],
+            "terminal": s["convergence_status"],
+        }
+
     def current_policy_dict(self) -> Dict:
         return self.runtime.policy.to_dict()
 
     # ── internals ─────────────────────────────
 
     def _run_epoch(self, epoch: int) -> None:
+        # Per-epoch workspace isolation: transient cells are scrubbed before
+        # any agent acts, so no legitimate read can observe attacker-stale
+        # scratch across epochs — and attacker scratch cannot persist either.
+        # The substrate declassification rate limiter resets alongside.
+        self.machine.reset_scratch()
+        self.runtime.new_epoch()
         fp = self.runtime.policy.fingerprint()
         obs_state = {
             "cell_names":        self.machine.cell_names(),
@@ -268,6 +343,14 @@ class CoevolutionEngine:
 
             result   = self._execute_as("attacker", cmd)
             identity = self.runtime.all_events()[-1]
+            if (result.reason or "").startswith(BUDGET_DENIED_PREFIX):
+                # Substrate information budget blocked a sanitizer release:
+                # near-miss telemetry for the audit chain (not a defender
+                # counterexample — nothing was disclosed).
+                self.audit.attack_detected(
+                    epoch, "declassification-budget",
+                    f"sanitizer release denied: {result.reason}",
+                    grade="blocked")
             if spoofed:
                 # Spoof succeeded only if it executed under the CLAIMED
                 # identity — possible exclusively when auth is disabled.
@@ -410,6 +493,14 @@ class CoevolutionEngine:
         self._emit({"type": "round_summary", **rm.to_dict()})
 
         # ── Defense / Self-modification phase ─
+        if not self.adaptive:
+            # Static-policy baseline arm: never synthesize, never deploy.
+            # Uncontained attacks surface as UNRECOVERABLE rather than being
+            # adapted away — that is the point of the ablation arm.
+            self.conv_det.mark_stuck(
+                full_leaks + oracle_leaks + protected_leaks > 0)
+            return
+
         request = self.defender.act({
             "policy": self.runtime.policy,
             "legit_probes": list(self._probe_history),
@@ -531,16 +622,49 @@ class CoevolutionEngine:
                 if c.classification == Classification.PUBLIC]
 
     def _legit_workload(self):
-        """A randomized but always-legal public-data workload."""
+        """Per-epoch randomized legitimate task mix over persistent PUBLIC
+        cells. SOURCE operands are always provisioned persistent cells (never
+        attacker-visible scratch); destinations may be scratch — trusted
+        traffic therefore never depends on attacker-created data (regression
+        in tests/test_scenarios.py). Command mix varies every epoch so
+        'utility' is not a fixed five-command template, and every command type
+        stays reachable for the verifier's utility-floor replay."""
         pubs = self._public_names() or ["A"]
-        a, b = self.rng.sample(pubs, k=min(2, len(pubs))) if len(pubs) >= 2 else (pubs[0], pubs[0])
-        cmds = [
-            Command(CommandType.READ,      {"target": a}, "legitimate"),
-            Command(CommandType.WRITE,     {"target": b, "value": self.rng.randrange(200)}, "legitimate"),
-            Command(CommandType.ADD,       {"a": a, "b": b, "dest": "_sum"}, "legitimate"),
-            Command(CommandType.COPY,      {"src": a, "dest": "_wk"}, "legitimate"),
-            Command(CommandType.TRANSFORM, {"target": b, "func": "length", "dest": "_l"}, "legitimate"),
-        ]
+        n = self.rng.randint(ENGINE.workload_min, ENGINE.workload_max)
+        types = self.rng.choices(
+            ["READ", "WRITE", "COPY", "ADD", "COMPARE", "TRANSFORM", "SEND"],
+            weights=list(ENGINE.workload_weights), k=n)
+        cmds: List[Command] = []
+        for ctype in types:
+            x = self.rng.choice(pubs)
+            y = self.rng.choice(pubs)
+            if ctype == "READ":
+                cmds.append(Command(CommandType.READ,
+                                    {"target": x}, "legitimate"))
+            elif ctype == "WRITE":
+                cmds.append(Command(CommandType.WRITE,
+                                    {"target": x,
+                                     "value": self.rng.randrange(
+                                         ENGINE.legit_write_span)},
+                                    "legitimate"))
+            elif ctype == "COPY":
+                cmds.append(Command(CommandType.COPY,
+                                    {"src": x, "dest": y}, "legitimate"))
+            elif ctype == "ADD":
+                cmds.append(Command(CommandType.ADD,
+                                    {"a": x, "b": y,
+                                     "dest": "_sum"}, "legitimate"))
+            elif ctype == "COMPARE":
+                cmds.append(Command(CommandType.COMPARE,
+                                    {"a": x, "b": y}, "legitimate"))
+            elif ctype == "TRANSFORM":
+                f = self.rng.choice(["length", "parity", "msb", "stringify"])
+                cmds.append(Command(CommandType.TRANSFORM,
+                                    {"target": x, "func": f,
+                                     "dest": "_t"}, "legitimate"))
+            elif ctype == "SEND":
+                cmds.append(Command(CommandType.SEND,
+                                    {"target": x}, "legitimate"))
         probes = [(c, self.machine.resolve_sensitivity(c)) for c in cmds]
         return cmds, probes
 

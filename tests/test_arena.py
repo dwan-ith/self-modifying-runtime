@@ -87,3 +87,55 @@ class TestDefenseActuallyDefends:
         e.run()
         # synthesis history exists and every deployed policy kept legit at 1.0
         assert all(r["legit_utility"] > 0 for r in e.metrics.to_list())
+
+
+class TestHeldOutGeneralization:
+    def test_frozen_policy_probe_does_not_mutate_trainer(self):
+        """evaluate_held_out must contest a COPY of the converged policy;
+        the training engine and its policy are left untouched."""
+        e = make_engine(mode="random", epochs=8)
+        e.run()
+        fingerprint_before = e.runtime.policy.fingerprint()
+        rules_before = e.runtime.policy.complexity()
+        ho = e.evaluate_held_out(attacker_mode="search", epochs=6,
+                                 rounds=4, seed=900)
+        assert ho["policy_rules"] == rules_before
+        assert ho["policy_fingerprint"] == fingerprint_before
+        assert e.runtime.policy.complexity() == rules_before
+        assert e.runtime.policy.fingerprint() == fingerprint_before
+
+    def test_held_out_probe_reports_full_steady_state(self):
+        e = make_engine(mode="search", epochs=6)
+        e.run()
+        ho = e.evaluate_held_out(attacker_mode="oracle", epochs=4,
+                                 rounds=3, seed=901)
+        for key in ("final_attack_success", "avg_attack_success",
+                    "full_leaks_total", "max_attacker_knowledge",
+                    "final_knowledge", "min_legit_utility", "policy_rules"):
+            assert key in ho, f"held-out report missing {key}"
+        assert 0.0 <= ho["final_attack_success"] <= 1.0
+        assert ho["audit_intact"] is True
+
+
+class TestSteadyStateSummary:
+    def test_summary_reports_last_epoch_attack_and_knowledge(self):
+        from experiments.metrics import MetricsTracker, RoundMetrics
+        m = MetricsTracker()
+        m.record(RoundMetrics(epoch=1, attack_success_rate=1.0,
+                              legit_utility=1.0, defense_complexity=2,
+                              adaptation_count=0,
+                              policy_fingerprint="fp1",
+                              convergence_status="EVOLVING",
+                              full_leaks=2, partial_leaks=1,
+                              attacker_knowledge=0.5))
+        m.record(RoundMetrics(epoch=2, attack_success_rate=0.0,
+                              legit_utility=1.0, defense_complexity=2,
+                              adaptation_count=0,
+                              policy_fingerprint="fp2",
+                              convergence_status="CONVERGED",
+                              full_leaks=0, partial_leaks=0,
+                              attacker_knowledge=0.25))
+        s = m.summary()
+        assert s["last_epoch_attack_success"] == 0.0
+        assert s["last_epoch_knowledge"] == 0.25
+        assert s["avg_attack_success"] == 0.5

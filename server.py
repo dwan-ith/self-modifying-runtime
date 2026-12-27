@@ -19,15 +19,16 @@ import asyncio
 import collections
 import json
 import mimetypes
-import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
+from core.tuning import ENGINE, EXPERIMENT, SYNTH
+
 _clients: Dict[Any, Dict[str, Any]] = {}      # ws -> {"q": asyncio.Queue, "loop": Loop}
 _registry_lock = threading.Lock()
-_replay: collections.deque = collections.deque(maxlen=5000)
+_replay: collections.deque = collections.deque(maxlen=SYNTH.max_log_entries // 4)
 _start_signal = threading.Event()
 MAX_QUEUE = 4000
 
@@ -69,7 +70,8 @@ def _fan_out(data: Dict) -> None:
 def _run_arena(attacker_mode: str, max_epochs: int, minimax_depth: int,
                rounds_per_epoch: int, seed,
                spoof_rate: float, enable_auth: bool,
-               enforce_data_integrity: bool = False) -> None:
+               enforce_data_integrity: bool = False,
+               llm_model=None) -> None:
     from engine.coevolution import CoevolutionEngine
     _start_signal.wait()            # demo: run begins when the first viewer connects
     engine = CoevolutionEngine(
@@ -82,6 +84,7 @@ def _run_arena(attacker_mode: str, max_epochs: int, minimax_depth: int,
         enable_auth=enable_auth,
         spoof_rate=spoof_rate,
         enforce_data_integrity=enforce_data_integrity,
+        llm_model=llm_model,
     )
     _fan_out({"type": "arena_start", "attacker_mode": attacker_mode,
               "max_epochs": max_epochs})
@@ -162,10 +165,11 @@ async def _ws_serve(port: int) -> None:
         await asyncio.Future()   # run forever
 
 
-def serve(port: int = 8765, attacker: str = "random", epochs: int = 50,
-          depth: int = 3, rounds: int = 5, seed=None,
+def serve(port: int = EXPERIMENT.server_port, attacker: str = "random",
+          epochs: int = ENGINE.max_epochs, depth: int = ENGINE.minimax_depth,
+          rounds: int = ENGINE.rounds_per_epoch, seed=None,
           spoof_rate: float = 0.0, enable_auth: bool = True,
-          enforce_data_integrity: bool = False) -> None:
+          enforce_data_integrity: bool = False, llm_model=None) -> None:
     http_port = port + 1   # e.g. 8766 for HTTP, 8765 for WS
 
     print("\n  Self-Modifying Runtime Dashboard")
@@ -181,7 +185,7 @@ def serve(port: int = 8765, attacker: str = "random", epochs: int = 50,
     threading.Thread(
         target=_run_arena,
         args=(attacker, epochs, depth, rounds, seed, spoof_rate, enable_auth,
-              enforce_data_integrity),
+              enforce_data_integrity, llm_model),
         daemon=True,
     ).start();
     asyncio.run(_ws_serve(port))
@@ -189,12 +193,13 @@ def serve(port: int = 8765, attacker: str = "random", epochs: int = 50,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Self-Modifying Runtime - Dashboard Server")
-    parser.add_argument("--port",     type=int, default=8765)
+    parser.add_argument("--port",     type=int, default=EXPERIMENT.server_port)
     parser.add_argument("--attacker", type=str, default="random",
-                        choices=["random", "search", "rl", "oracle"])
-    parser.add_argument("--epochs",   type=int, default=50)
-    parser.add_argument("--depth",    type=int, default=3)
-    parser.add_argument("--rounds",   type=int, default=5)
+                        choices=["random", "search", "rl", "oracle", "llm"])
+    parser.add_argument("--llm-model", type=str, default=None)
+    parser.add_argument("--epochs",   type=int, default=ENGINE.max_epochs)
+    parser.add_argument("--depth",    type=int, default=ENGINE.minimax_depth)
+    parser.add_argument("--rounds",   type=int, default=ENGINE.rounds_per_epoch)
     parser.add_argument("--seed",     type=int, default=None)
     parser.add_argument("--spoof",    type=float, default=0.0)
     parser.add_argument("--schema",   action="store_true")
@@ -203,7 +208,7 @@ def main() -> None:
     serve(port=args.port, attacker=args.attacker, epochs=args.epochs,
           depth=args.depth, rounds=args.rounds, seed=args.seed,
           spoof_rate=args.spoof, enable_auth=args.enable_auth,
-          enforce_data_integrity=args.schema)
+          enforce_data_integrity=args.schema, llm_model=args.llm_model)
 
 
 if __name__ == "__main__":

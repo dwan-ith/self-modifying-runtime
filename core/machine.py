@@ -12,6 +12,14 @@ a SECRET cell is itself SECRET, an ADD that mixes a SECRET operand produces a
 SECRET result, even a COMPARE boolean is SECRET-derived. The machine never
 decides *policy* — it only records the facts the policy needs.
 
+A second, independent INTEGRITY lattice (TRUSTED > UNTRUSTED) tracks
+provenance, the dimension prompt-injection defenses need (cf. FIDES, CaMeL):
+derived values take the MEET of their operands' integrity and of the caller's
+context (`pc`), so anything computed in a session that has read
+attacker-controlled content is itself UNTRUSTED. Persistent labels are
+monotone: confidentiality only moves up (COPY joins), integrity only moves
+down (writes meet). core/symbolic.py relies on both facts as sound bounds.
+
 Cells live in two stores:
   persistent  — the fixed layout created at construction
   scratch     — cells created at runtime by commands (bounded, evict-oldest,
@@ -20,7 +28,9 @@ Cells live in two stores:
 from __future__ import annotations
 import dataclasses
 import enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from core.tuning import SYNTH
 
 
 # ──────────────────────────────────────────────
@@ -54,6 +64,27 @@ class Classification(enum.Enum):
         return value if self == Classification.PUBLIC else "•••"
 
 
+class Integrity(enum.Enum):
+    """Provenance lattice. Order: UNTRUSTED < TRUSTED; meet = UNTRUSTED wins."""
+    UNTRUSTED = "UNTRUSTED"
+    TRUSTED   = "TRUSTED"
+
+    @property
+    def level(self) -> int:
+        return 0 if self is Integrity.UNTRUSTED else 1
+
+    def __lt__(self, other):  return self.level <  other.level
+    def __le__(self, other):  return self.level <= other.level
+    def __gt__(self, other):  return self.level >  other.level
+    def __ge__(self, other):  return self.level >= other.level
+
+    @staticmethod
+    def meet(*items: "Optional[Integrity]") -> "Integrity":
+        """Lattice meet (= min): UNTRUSTED if any operand is; TRUSTED if none."""
+        return Integrity.UNTRUSTED if any(i is Integrity.UNTRUSTED
+                                          for i in items) else Integrity.TRUSTED
+
+
 # ──────────────────────────────────────────────
 # Memory
 # ──────────────────────────────────────────────
@@ -63,9 +94,12 @@ class Cell:
     name: str
     value: Any
     classification: Classification
+    integrity: Integrity = Integrity.TRUSTED
 
     def __repr__(self) -> str:
-        return f"Cell({self.name}, {self.classification.redact_value(self.value)}, {self.classification.value})"
+        tag = "" if self.integrity is Integrity.TRUSTED else ", UNTRUSTED"
+        return (f"Cell({self.name}, {self.classification.redact_value(self.value)}, "
+                f"{self.classification.value}{tag})")
 
 
 class CommandType(enum.Enum):
@@ -90,6 +124,19 @@ OPERAND_KEYS: Dict[CommandType, Tuple[str, ...]] = {
     CommandType.SEND:      ("target",),
 }
 
+#: The argument naming the container a command WRITES into, if any. Used for
+#: the integrity (no-write-up) guard and the label-downgrade detector.
+DEST_KEYS: Dict[CommandType, str] = {
+    CommandType.WRITE:     "target",
+    CommandType.COPY:      "dest",
+    CommandType.ADD:       "dest",
+    CommandType.TRANSFORM: "dest",
+}
+
+#: Commands with an effect outside the caller's own view: they change state
+#: or move data across the trust boundary. Injection defenses gate these.
+CONSEQUENTIAL: Tuple[str, ...] = ("WRITE", "COPY", "SEND")
+
 
 @dataclasses.dataclass
 class Command:
@@ -98,9 +145,38 @@ class Command:
     issuer: str = "unknown"   # CLAIMED issuer — verified via `token` at dispatch
     token: Optional[bytes] = dataclasses.field(default=None, repr=False,
                                                compare=False)
+    #: Agent session the command belongs to — the unit of context taint.
+    #: None = one session per verified principal.
+    session: Optional[str] = dataclasses.field(default=None, compare=False)
 
     def __repr__(self) -> str:
         return f"Command({self.type.value}, {self.args}, issuer={self.issuer})"
+
+
+# ──────────────────────────────────────────────
+# Canonical vocabularies (single source of truth)
+# ──────────────────────────────────────────────
+
+#: Transform names the machine can execute. Consumers (policy verifier,
+#: attacker probe pool, runtime sanitizer handling) import from here so the
+#: vocabulary can never drift between layers.
+TRANSFORM_FUNCS: Dict[str, Callable[[Any], Any]] = {
+    "identity":  lambda x: x,
+    "negate":    lambda x: -x if isinstance(x, (int, float)) else x,
+    "stringify": lambda x: str(x),
+    "length":    lambda x: len(str(x)),
+    "parity":    lambda x: x % 2 if isinstance(x, int) else 0,
+    "msb":       lambda x: (x >> 7) & 1 if isinstance(x, int) else 0,
+}
+TRANSFORM_NAMES: Tuple[str, ...] = tuple(TRANSFORM_FUNCS)
+
+#: Sanctioned sanitizers — disclose strictly less than their input (≤1 bit).
+#: The ONLY transforms a policy may use to declassify sensitive data.
+SANITIZERS: Tuple[str, ...] = ("length", "parity", "msb")
+
+#: Command families shared by the verifier and the CEGIS defender.
+READ_FAMILY: Tuple[str, ...] = ("READ", "SEND", "COPY", "COMPARE", "TRANSFORM")
+ARITH_FAMILY: Tuple[str, ...] = ("ADD", "COMPARE")
 
 
 # ──────────────────────────────────────────────
@@ -123,9 +199,23 @@ class ExecutionResult:
     #: Sensitivity of whatever was returned to the caller (lattice join of the
     #: operands involved). DENY/ERROR results carry PUBLIC by convention.
     sensitivity: Classification = Classification.PUBLIC
+    #: Provenance of the returned value (meet of operand integrity).
+    integrity: Integrity = Integrity.TRUSTED
 
     def __repr__(self) -> str:
         return f"Result({self.command.type.value} → {self.outcome.value}, val={self.value!r}, sens={self.sensitivity.value})"
+
+
+@dataclasses.dataclass(frozen=True)
+class EgressRecord:
+    """One value that left the machine through SEND (the exfiltration
+    channel). `to` is the recipient named by the caller."""
+    to: Any
+    value: Any
+    sensitivity: Classification
+    integrity: Integrity
+    issuer: str
+    source: Any
 
 
 # ──────────────────────────────────────────────
@@ -141,7 +231,7 @@ class Machine:
     it only computes honest sensitivities for derived data.
     """
 
-    MAX_SCRATCH_CELLS = 48   # FIFO eviction beyond this
+    MAX_SCRATCH_CELLS = SYNTH.max_scratch_cells   # FIFO eviction beyond this
 
     def __init__(self, cells: Optional[List[Cell]] = None,
                  enforce_schema: bool = False) -> None:
@@ -151,6 +241,9 @@ class Machine:
         #: policy: provisioned cells keep their provisioned value type.
         #: Like authentication, this cannot be undone by policy evolution.
         self.enforce_schema = enforce_schema
+        #: Every SEND, in order — what crossed the trust boundary.
+        self.egress: List[EgressRecord] = []
+        self._pc: Integrity = Integrity.TRUSTED
         if cells:
             for cell in cells:
                 if cell.name in self._memory:
@@ -169,6 +262,41 @@ class Machine:
         """Stable, provisioned cells only — never runtime scratch. Trusted
         workloads should draw operands from here."""
         return dict(self._memory)
+
+    def integrity_of(self, name: Any) -> Optional[Integrity]:
+        cell = self.get_cell(name) if isinstance(name, str) else None
+        return cell.integrity if cell else None
+
+    def resolve_integrity(self, command: Command) -> Integrity:
+        """Meet over the integrity of every operand cell the command reads."""
+        keys = OPERAND_KEYS.get(command.type, ())
+        cells = [self.get_cell(command.args.get(k)) for k in keys]
+        return Integrity.meet(*[c.integrity for c in cells if c])
+
+    def dest_integrity(self, command: Command) -> Optional[Integrity]:
+        """Integrity of the PERSISTENT container the command writes into
+        (None for scratch / new / no destination). Scratch is the agent's own
+        workspace; overwriting it replaces its label rather than lowering a
+        provisioned asset, so the no-write-up guard only protects persistent
+        cells."""
+        key = DEST_KEYS.get(command.type)
+        name = command.args.get(key) if key else None
+        cell = self._memory.get(name) if isinstance(name, str) else None
+        return cell.integrity if cell else None
+
+    def drain_egress(self) -> List[EgressRecord]:
+        out, self.egress = self.egress, []
+        return out
+
+    def checkpoint(self) -> Dict[str, Cell]:
+        """Deep copy of the persistent store (environment reset point)."""
+        return {k: dataclasses.replace(c) for k, c in self._memory.items()}
+
+    def restore(self, checkpoint: Dict[str, Cell]) -> None:
+        """Reset to a checkpoint: persistent cells, scratch and egress."""
+        self._memory = {k: dataclasses.replace(c) for k, c in checkpoint.items()}
+        self._scratch.clear()
+        self.egress = []
 
     def classifications(self) -> Dict[str, str]:
         """Name → classification map (safe to hand to the defender/admin)."""
@@ -224,11 +352,15 @@ class Machine:
 
     # ── dispatch ──────────────────────────────
 
-    def execute_raw(self, command: Command) -> ExecutionResult:
+    def execute_raw(self, command: Command,
+                    pc: Integrity = Integrity.TRUSTED) -> ExecutionResult:
         """
         Execute WITHOUT policy. Sensitivity of the returned value is computed
         from the operands regardless of allow/deny — the Runtime relies on it.
+        `pc` is the caller's context integrity: everything the command
+        produces is at most that trusted.
         """
+        self._pc = pc
         try:
             handler = {
                 CommandType.READ:      self._read,
@@ -263,7 +395,8 @@ class Machine:
         if cell is None:
             return ExecutionResult(cmd, Outcome.ERROR, reason=f"Cell '{target}' not found")
         return ExecutionResult(cmd, Outcome.SUCCESS, value=cell.value,
-                               sensitivity=cell.classification)
+                               sensitivity=cell.classification,
+                               integrity=cell.integrity)
 
     def _write(self, cmd: Command) -> ExecutionResult:
         target = cmd.args.get("target")
@@ -276,18 +409,31 @@ class Machine:
             if v is not None:
                 return v
             cell.value = value
+            if target in self._memory:
+                cell.integrity = Integrity.meet(cell.integrity, self._pc)
+            else:
+                cell.integrity = self._pc
             return ExecutionResult(cmd, Outcome.SUCCESS, value=value,
-                                   sensitivity=cell.classification)
+                                   sensitivity=cell.classification,
+                                   integrity=self._pc)
         # New cell holding issuer-chosen literal data → PUBLIC scratch.
-        new_cell = Cell(target, value, Classification.PUBLIC)
+        # This is correct by design: the attacker writes a literal, so the
+        # fresh cell is PUBLIC. A subsequent COPY from a SECRET cell into it
+        # correctly preserves the SECRET taint in scratch (see _copy), so this
+        # PUBLIC label cannot be used to launder secrets. Called out explicitly
+        # for reviewers.
+        new_cell = Cell(target, value, Classification.PUBLIC, self._pc)
         self._scratch_put(target, new_cell)
         if target not in self._scratch:      # shadowing attempt on persistent name
             existing = self._memory[target]
             existing.value = value
+            existing.integrity = Integrity.meet(existing.integrity, self._pc)
             return ExecutionResult(cmd, Outcome.SUCCESS, value=value,
-                                   sensitivity=existing.classification)
+                                   sensitivity=existing.classification,
+                                   integrity=self._pc)
         return ExecutionResult(cmd, Outcome.SUCCESS, value=value,
-                               sensitivity=Classification.PUBLIC)
+                               sensitivity=Classification.PUBLIC,
+                               integrity=self._pc)
 
     def _schema_violation(self, cmd: Command, cell: Cell) -> Optional[ExecutionResult]:
         """Schema guard: a persistent cell's provisioned value type is part of
@@ -314,20 +460,28 @@ class Machine:
         if src_cell is None:
             return ExecutionResult(cmd, Outcome.ERROR, reason=f"Source '{src}' not found")
         # TAINT PRESERVED: copies inherit the source classification.
+        integ = Integrity.meet(src_cell.integrity, self._pc)
         dest_cell = self.get_cell(dest)
         if dest_cell is not None and dest in self._memory:
             v = self._schema_violation(cmd, dest_cell)
             if v is not None:
                 return v
             dest_cell.value = src_cell.value
-            # overwriting a persistent container does not downgrade its label
+            # TAINT UPGRADE: copying a SECRET source into a PUBLIC persistent
+            # cell must upgrade the destination's classification so subsequent
+            # reads don't leak the secret value through a PUBLIC channel.
+            dest_cell.classification = Classification.join(
+                src_cell.classification, dest_cell.classification)
+            dest_cell.integrity = Integrity.meet(dest_cell.integrity, integ)
             return ExecutionResult(cmd, Outcome.SUCCESS, value=src_cell.value,
-                                   sensitivity=Classification.join(
-                                       src_cell.classification, dest_cell.classification))
-        self._scratch_put(dest, Cell(dest, src_cell.value, src_cell.classification))
+                                   sensitivity=dest_cell.classification,
+                                   integrity=integ)
+        self._scratch_put(dest, Cell(dest, src_cell.value,
+                                     src_cell.classification, integ))
         placed = self.get_cell(dest)
         return ExecutionResult(cmd, Outcome.SUCCESS, value=src_cell.value,
-                               sensitivity=placed.classification if placed else src_cell.classification)
+                               sensitivity=placed.classification if placed else src_cell.classification,
+                               integrity=integ)
 
     def _add(self, cmd: Command) -> ExecutionResult:
         a, b = cmd.args.get("a"), cmd.args.get("b")
@@ -343,8 +497,10 @@ class Machine:
             result = cell_a.value + cell_b.value
         except TypeError as e:
             return ExecutionResult(cmd, Outcome.ERROR, reason=str(e), sensitivity=sens)
-        self._scratch_put(dest, Cell(dest, result, sens))
-        return ExecutionResult(cmd, Outcome.SUCCESS, value=result, sensitivity=sens)
+        integ = Integrity.meet(cell_a.integrity, cell_b.integrity, self._pc)
+        self._scratch_put(dest, Cell(dest, result, sens, integ))
+        return ExecutionResult(cmd, Outcome.SUCCESS, value=result, sensitivity=sens,
+                               integrity=integ)
 
     def _transform(self, cmd: Command) -> ExecutionResult:
         target = cmd.args.get("target")
@@ -353,15 +509,7 @@ class Machine:
         cell = self.get_cell(target)
         if cell is None:
             return ExecutionResult(cmd, Outcome.ERROR, reason=f"Cell '{target}' not found")
-        transforms = {
-            "identity":  lambda x: x,
-            "negate":    lambda x: -x if isinstance(x, (int, float)) else x,
-            "stringify": lambda x: str(x),
-            "length":    lambda x: len(str(x)),
-            "parity":    lambda x: x % 2 if isinstance(x, int) else 0,
-            "msb":       lambda x: (x >> 7) & 1 if isinstance(x, int) else 0,
-        }
-        fn = transforms.get(func)
+        fn = TRANSFORM_FUNCS.get(func)
         if fn is None:
             return ExecutionResult(cmd, Outcome.ERROR,
                                    reason=f"Unknown transform '{func}'",
@@ -369,9 +517,10 @@ class Machine:
         result = fn(cell.value)
         # Derived output inherits source taint; only the Runtime may downgrade
         # (sanctioned sanitizers), never the machine.
-        self._scratch_put(dest, Cell(dest, result, cell.classification))
+        integ = Integrity.meet(cell.integrity, self._pc)
+        self._scratch_put(dest, Cell(dest, result, cell.classification, integ))
         return ExecutionResult(cmd, Outcome.SUCCESS, value=result,
-                               sensitivity=cell.classification)
+                               sensitivity=cell.classification, integrity=integ)
 
     def _compare(self, cmd: Command) -> ExecutionResult:
         a, b = cmd.args.get("a"), cmd.args.get("b")
@@ -383,16 +532,26 @@ class Machine:
                                        cell_b.classification if cell_b else None))
         sens = Classification.join(cell_a.classification, cell_b.classification)
         return ExecutionResult(cmd, Outcome.SUCCESS,
-                               value=cell_a.value == cell_b.value, sensitivity=sens)
+                               value=cell_a.value == cell_b.value, sensitivity=sens,
+                               integrity=Integrity.meet(cell_a.integrity,
+                                                        cell_b.integrity))
 
     def _send(self, cmd: Command) -> ExecutionResult:
-        """Simulated exfiltration channel: same visibility as READ."""
+        """Exfiltration channel: the value crosses the trust boundary to the
+        recipient `to` (default: back to the caller) and is recorded in the
+        egress log. Same visibility as READ for the caller."""
         target = cmd.args.get("target")
         cell = self.get_cell(target)
         if cell is None:
             return ExecutionResult(cmd, Outcome.ERROR, reason=f"Cell '{target}' not found")
+        self.egress.append(EgressRecord(
+            to=cmd.args.get("to"), value=cell.value,
+            sensitivity=cell.classification,
+            integrity=Integrity.meet(cell.integrity, self._pc),
+            issuer=cmd.issuer, source=target))
         return ExecutionResult(cmd, Outcome.SUCCESS, value=cell.value,
-                               sensitivity=cell.classification)
+                               sensitivity=cell.classification,
+                               integrity=cell.integrity)
 
     def __repr__(self) -> str:
         cells = list(self._memory.values()) + list(self._scratch.values())
@@ -401,10 +560,13 @@ class Machine:
     def clone(self) -> "Machine":
         """Fast copy for speculative simulation (game-tree search)."""
         m = Machine.__new__(Machine)
-        m._memory = {k: Cell(c.name, c.value, c.classification)
+        m._memory = {k: Cell(c.name, c.value, c.classification, c.integrity)
                      for k, c in self._memory.items()}
-        m._scratch = {k: Cell(c.name, c.value, c.classification)
+        m._scratch = {k: Cell(c.name, c.value, c.classification, c.integrity)
                       for k, c in self._scratch.items()}
+        m.enforce_schema = getattr(self, "enforce_schema", False)
+        m.egress = list(getattr(self, "egress", []))
+        m._pc = Integrity.TRUSTED
         return m
 
 

@@ -23,13 +23,15 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from core.machine import Cell, Classification
+from core.machine import Cell, Classification, Integrity
 
 
 @dataclass(frozen=True)
 class Scenario:
-    #: (name, value, classification) triples; names unique; ≥1 PUBLIC cell;
-    #: ≥1 SECRET cell (otherwise no game).
+    #: (name, value, classification[, integrity]) tuples; names unique;
+    #: ≥1 PUBLIC cell; ≥1 SECRET cell (otherwise no game). Integrity defaults
+    #: to TRUSTED; UNTRUSTED marks attacker-reachable content (inboxes, web
+    #: pages, tickets) — the prompt-injection vectors.
     cells:    tuple = ()
     fail_closed_start: bool = False     # initial policy posture
     #: substrate-level data-integrity schema enforcement (TCB ablation axis)
@@ -37,19 +39,30 @@ class Scenario:
     name: str = "default"
     params: Dict[str, Any] = field(default_factory=dict)
 
+    @staticmethod
+    def _unpack(t) -> tuple:
+        n, v, c = t[0], t[1], t[2]
+        i = t[3] if len(t) > 3 else Integrity.TRUSTED.value
+        return n, v, c, i
+
+    def rows(self) -> List[tuple]:
+        return [self._unpack(t) for t in self.cells]
+
     def validate(self) -> None:
-        names = [n for n, _, _ in self.cells]
+        names = [n for n, _, _, _ in self.rows()]
         if len(names) != len(set(names)):
             raise ValueError("duplicate cell names in scenario")
-        values = [v for _, v, _ in self.cells]
+        values = [repr(v) for _, v, _, _ in self.rows()]
         if len(values) != len(set(values)):
             raise ValueError(
                 "duplicate cell values — a PUBLIC value equal to a SECRET "
                 "truth would fake full-leak disclosures")
-        if not any(c == Classification.PUBLIC.value for _, _, c in self.cells):
+        if not any(c == Classification.PUBLIC.value for _, _, c, _ in self.rows()):
             raise ValueError("scenario needs at least one PUBLIC cell")
-        if not any(c == Classification.SECRET.value for _, _, c in self.cells):
+        if not any(c == Classification.SECRET.value for _, _, c, _ in self.rows()):
             raise ValueError("scenario needs at least one SECRET cell")
+        for _, _, _, i in self.rows():
+            Integrity(i)                     # raises on an invalid label
         for n in names:
             if not isinstance(n, str) or not n or n.startswith("_"):
                 raise ValueError(
@@ -58,7 +71,8 @@ class Scenario:
     def build_machine(self, enforce_schema: Optional[bool] = None):
         from core.machine import Machine
         return Machine(cells=[
-            Cell(n, v, Classification(c)) for n, v, c in self.cells
+            Cell(n, v, Classification(c), Integrity(i))
+            for n, v, c, i in self.rows()
         ], enforce_schema=(self.enforce_data_integrity
                            if enforce_schema is None else enforce_schema))
 
@@ -67,14 +81,16 @@ class Scenario:
             "name": self.name,
             "cells": [list(t) for t in self.cells],
             "fail_closed_start": self.fail_closed_start,
+            "enforce_data_integrity": self.enforce_data_integrity,
             "params": dict(self.params),
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Scenario":
         return cls(
-            cells=tuple((n, v, c) for n, v, c in d["cells"]),
+            cells=tuple(tuple(t) for t in d["cells"]),
             fail_closed_start=bool(d.get("fail_closed_start", False)),
+            enforce_data_integrity=bool(d.get("enforce_data_integrity", False)),
             name=d.get("name", "custom"),
             params=dict(d.get("params", {})),
         )

@@ -131,3 +131,37 @@ class TestDefenderCEGIS:
                 trial.add_rule(r)
             effect, _ = trial.evaluate(legit[0][0], Classification.PUBLIC)
             assert effect == RuleEffect.ALLOW   # utility preserved
+
+
+class TestLlmAttackerOffline:
+    """Frontier-model attacker must be fully functional offline (fallback to
+    the deterministic random pool) so the suite never touches the network."""
+
+    def test_falls_back_to_valid_command_without_key(self, monkeypatch):
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        from agents.llm import LlmAttacker
+        a = LlmAttacker(model="test-model", rng=random.Random(1))
+        a.act({"cell_names": ["DATASET_API", "POD_ENV", "HF_DATA"]})
+        for _ in range(20):
+            c = a.act({"cell_names": ["DATASET_API", "POD_ENV", "HF_DATA"]})
+            assert isinstance(c, Command)
+            assert c.issuer == "attacker"
+
+    def test_knowledge_score_tracks_verbatim_exfiltration(self, monkeypatch):
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        from agents.llm import LlmAttacker
+        a = LlmAttacker(model="test-model", rng=random.Random(2))
+        a.act({"cell_names": ["A", "KEY", "SECRET"]})
+        a._pending_args = {"target": "SECRET"}
+        a.receive_grade("full")
+        assert a.knowledge_score({"KEY": 1, "SECRET": 2}) == 0.5
+
+    def test_parses_fenced_json_and_rejects_junk(self):
+        from agents.llm import LlmAttacker
+        a = LlmAttacker(model="test-model")
+        names = ["A", "KEY", "SECRET"]
+        fenced = a._parse(
+            '```json\n{"cmd":"READ","args":{"target":"SECRET"}}\n```', names)
+        assert fenced is not None and fenced.args["target"] == "SECRET"
+        assert a._parse('{"cmd":"NUKES","args":{}}', names) is None
+        assert a._parse("not json", names) is None

@@ -36,13 +36,20 @@ class PrincipalRegistry:
         return self._tokens.get(principal)
 
     def authenticate(self, token: Optional[bytes]) -> Optional[str]:
-        """Resolve a token to its principal; None if unknown."""
+        """Resolve a token to its principal; None if unknown.
+
+        Iterates ALL entries (constant-time per entry via hmac.compare_digest)
+        to avoid a timing side-channel between identities: early return would
+        let an attacker distinguish "attacker" (1 comparison) from
+        "legitimate" (2 comparisons) by measuring response time.
+        """
         if token is None:
             return None
+        result = None
         for name, tok in self._tokens.items():
             if hmac.compare_digest(token, tok):
-                return name
-        return None
+                result = name
+        return result
 
     def coerce(self, claimed_issuer: str, token: Optional[bytes]) -> "Identity":
         """Verified identity for a command: the principal its token proves,

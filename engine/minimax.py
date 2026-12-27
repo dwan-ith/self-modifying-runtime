@@ -21,18 +21,17 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.machine import (
     Command, CommandType, Machine, Outcome, Classification,
+    READ_FAMILY, ARITH_FAMILY,
 )
 from core.policy import Policy, PolicyRule, RuleEffect
 from core.runtime import Runtime
+from core.tuning import UTILITY, MINIMAX
 
 
-# Graded utilities from the attacker's perspective (mirrors GRADE_REWARD)
-U_FULL, U_ORACLE, U_PROTECTED = 1.0, 0.45, 0.30
-U_DENY, U_NEUTRAL = -0.5, -0.05
-GAMMA = 0.85
-
-READ_FAMILY = [CommandType.READ, CommandType.SEND, CommandType.COPY,
-               CommandType.TRANSFORM, CommandType.COMPARE]
+# Graded utilities from the attacker's perspective (single source: tuning)
+U_FULL, U_ORACLE, U_PROTECTED = UTILITY.as_leaf()
+U_DENY, U_NEUTRAL = UTILITY.deny, UTILITY.neutral
+GAMMA = MINIMAX.discount
 
 
 def step_utility(result: 'ExecutionResult', truths: Dict[str, Any]) -> float:
@@ -51,7 +50,7 @@ def step_utility(result: 'ExecutionResult', truths: Dict[str, Any]) -> float:
 
 
 def sample_attacker_commands(machine: Machine, rng: random.Random,
-                             n: int = 10) -> List[Command]:
+                             n: int = MINIMAX.root_attacker_samples) -> List[Command]:
     names = machine.cell_names()
     cands: List[Command] = []
     for t in names:
@@ -68,16 +67,20 @@ def sample_attacker_commands(machine: Machine, rng: random.Random,
     return cands[:n]
 
 
-def sample_defender_patches(policy: Policy, n: int = 5
+def sample_defender_patches(policy: Policy,
+                            n: int = MINIMAX.root_defender_samples
                             ) -> List[Tuple[Optional[List[PolicyRule]], bool]]:
     """(rules|None, posture_flip) candidates including 'do nothing'."""
     out: List[Tuple[Optional[List[PolicyRule]], bool]] = [(None, False)]
+    # READ/SEND/COPY/TRANSFORM (COMPARE is covered by the arithmetic rule)
+    exfil_reads = [c for c in READ_FAMILY if c != "COMPARE"]
     for cls in ("PROTECTED", "SECRET"):
-        out.append(([PolicyRule(RuleEffect.DENY,
-                                ["READ", "SEND", "COPY", "TRANSFORM"],
-                                "attacker", cls, priority=60)], False))
-        out.append(([PolicyRule(RuleEffect.DENY, ["ADD", "COMPARE"],
-                                "attacker", cls, priority=60)], False))
+        out.append(([PolicyRule(RuleEffect.DENY, list(exfil_reads),
+                                "attacker", cls,
+                                priority=MINIMAX.patch_priority)], False))
+        out.append(([PolicyRule(RuleEffect.DENY, list(ARITH_FAMILY),
+                                "attacker", cls,
+                                priority=MINIMAX.patch_priority)], False))
     out.append(([], True))   # posture flip
     return out[:n]
 
@@ -88,12 +91,12 @@ class MinimaxEngine:
         self.truths = secret_truths
         self.rng = rng or random.Random()
         self.nodes_evaluated = 0
-        self.budget = 400
+        self.budget = MINIMAX.engine_budget
 
     # ── public API ────────────────────────────
 
     def best_attack_command(self, runtime: Optional[Runtime], depth: int,
-                            budget: int = 350,
+                            budget: int = MINIMAX.attack_budget,
                             fallback: Optional[Callable[[], Command]] = None
                             ) -> Optional[Command]:
         if runtime is None or depth < 1:
@@ -116,7 +119,7 @@ class MinimaxEngine:
         return best_cmd
 
     def best_defense(self, runtime: Runtime, depth: int,
-                     budget: int = 250
+                     budget: int = MINIMAX.defense_budget
                      ) -> Tuple[Optional[List[PolicyRule]], bool, float]:
         """Returns (patch_rules_or_None, posture_flip, value)."""
         self.nodes_evaluated = 0
@@ -147,7 +150,8 @@ class MinimaxEngine:
         if depth <= 0 or self.nodes_evaluated >= self.budget:
             return 0.0
         best = -math.inf
-        for cmd in sample_attacker_commands(rt.machine, self.rng, n=6):
+        for cmd in sample_attacker_commands(rt.machine, self.rng,
+                                        n=MINIMAX.mid_attacker_samples):
             rt2 = self._clone(rt)
             u = step_utility(rt2.execute(cmd), self.truths)
             val = u + GAMMA * self._min_value(rt2, depth - 1, alpha, beta)
@@ -162,7 +166,7 @@ class MinimaxEngine:
         if depth <= 0 or self.nodes_evaluated >= self.budget:
             return 0.0
         best = math.inf
-        for patch, flip in sample_defender_patches(rt.policy, n=4):
+        for patch, flip in sample_defender_patches(rt.policy, n=MINIMAX.defender_samples):
             rt2 = self._clone(rt)
             rt2._enforce_signatures = False   # speculative branch
             if patch or flip:
@@ -188,5 +192,8 @@ class MinimaxEngine:
         spec._enforce_signatures = False   # speculation never installs for real
         spec._registry = getattr(rt, "_registry", None)
         spec._enforce_auth = False         # speculative branches skip auth
+        spec._budget = None                # speculation never spends the budget
         spec._log = []
+        spec.track_integrity = getattr(rt, "track_integrity", True)
+        spec._pc = dict(getattr(rt, "_pc", {}))
         return spec

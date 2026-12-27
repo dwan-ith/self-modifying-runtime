@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Unit + property tests
+        run: python -m pytest tests/ -q
+      - name: Kill-chain replay (containment proof)
+        run: python -m engine.replay
+      - name: Live MCP guard (stdio server, zero delivered secrets)
+        run: python -m guard.demo --mode hold
+      - name: Live confused-deputy guard (injection)
+        run: python -m guard.demo --threat-model injection
+      - name: Prompt-injection benchmark (smoke)
+        run: python experiments/agent_bench.py --seeds 1 --epochs 10 --no-transfer --fatigue 0 --bootstrap-iters 500 --out-dir results-smoke
+      - name: Ablation smoke gate (deterministic, isolated evidence)
+        run: python experiments/ablation.py --arms adaptive,static-p0 --modes random,search --seeds 1 --bootstrap-iters 2000 --out-dir results-smoke
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ablation-evidence
+          path: results-smoke/
